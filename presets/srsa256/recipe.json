@@ -1,0 +1,22 @@
+{
+  "experiment": "dual-stream-srsa-w256-v1",
+  "arguments": [
+    "--system", "F", "--stream-width", "256",
+    "--seed", "17", "--steps", "30000", "--warmup", "3000",
+    "--global-batch", "24", "--microbatch", "1", "--eval-batch", "2", "--workers", "1",
+    "--interval", "8000", "--recovery-interval", "1000",
+    "--channel-chunk", "64", "--source-chunk", "512", "--time-chunk", "256", "--patch-chunk", "64",
+    "--no-checkpoint-decoder", "--balance-ranks", "--aux-reconstruction"
+  ],
+  "native_window_overrides": {
+    "--channel-chunk": 16,
+    "--source-chunk": 128,
+    "--time-chunk": 64,
+    "--patch-chunk": 8
+  },
+  "full_selection_steps": [8000, 16000, 24000, 30000],
+  "recovery_every_steps": 1000,
+  "full_selection_windows": 168000,
+  "final_calibration_windows": 168000,
+  "final_synthetic_test_windows": 336000
+}
