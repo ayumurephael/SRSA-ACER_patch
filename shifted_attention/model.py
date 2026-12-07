@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .attention import MultiHeadAttention, ShiftedChannelAttention, StateLinear, masked_rows
-from .config import ModelConfig, ACERConfig
+from .config import ModelConfig, ACERConfig, SlotACERConfig
 from .srsa import SoftRoutedChannelAttention
 from .activation_policy import activation_policy
 
@@ -330,7 +330,7 @@ def masked_logmeanexp(logits, valid, inverse_temperature=1.):
 class SRSAACER(SRSA):
     """Dual-stream encoder with system evidence and conditional patch-to-root readout."""
     def __init__(self, config=None, **kwargs):
-        cfg = ACERConfig() if config is None else config
+        cfg = SlotACERConfig() if config is None else config
         if not isinstance(cfg, ACERConfig):
             raise ValueError("SRSAACER requires an ACERConfig")
         super().__init__(cfg, **kwargs)
@@ -368,16 +368,47 @@ class SRSAACER(SRSA):
         return torch.cat([self._run(self._evidence_chunk,H[:,:,p:p+step],m[:,:,p:p+step],
                                     rematerialize=remat) for p in range(0,H.shape[2],step)],dim=1)
 
-    def _root_tile(self,H,k,v,m,e_ok,start):
-        from .acer_kernel import acer_attention
-        h = self.config.readout_heads
-        q0 = self.acer_qnorm(H)
-        q = self.acer_q(q0).unflatten(-1,(h,-1)).permute(0,3,1,2,4)
-        c = acer_attention(q,k,v,self.acer_lag,m,e_ok,query_start=start)
-        c = c.permute(0,2,3,1,4).reshape_as(H)
+    def _conditioned_score(self,H,q0,c,m):
         a = masked_rows(H + self.acer_out(self.acer_gate(q0).sigmoid()*c),m)
         Hc = masked_rows(a+self.acer_ff(self.acer_ffnorm(a)),m)
         return torch.where(m,self.root_score(Hc).squeeze(-1),0.)
+
+    def _query_heads(self,H):
+        q0 = self.acer_qnorm(H)
+        q = self.acer_q(q0).unflatten(-1,(self.config.readout_heads,-1)).permute(0,3,1,2,4)
+        return q0, q
+
+    def _root_tile(self,H,k,v,m,e_ok,start):
+        from .acer_kernel import acer_attention
+        q0, q = self._query_heads(H)
+        c = acer_attention(q,k,v,self.acer_lag,m,e_ok,query_start=start)
+        return self._conditioned_score(H,q0,c.permute(0,2,3,1,4).reshape_as(H),m)
+
+    def _slot_root_scores(self,H,k,v,m,e_ok,remat):
+        from .acer_slot import slot_attention
+        cfg = self.config
+        backend = cfg.acer_backend
+        if backend == "auto" and not self.training and H.is_cuda and H.shape[1] > 128:
+            # The fused kernel tiles at most 128 channel lanes. Keep *all* receivers
+            # in the exact streaming reduction on larger external evaluation series.
+            backend = "tiled"
+        scores = []
+        for start in range(0,H.shape[2],cfg.acer_query_tile):
+            strip = H[:,:,start:start+cfg.acer_query_tile]
+            valid = m[:,:,start:start+cfg.acer_query_tile]
+            q0, q = self._query_heads(strip)
+            # Competition spans every receiver of this sample. K/V cover the entire window.
+            context = slot_attention(q,k,v,valid,e_ok,self.acer_lag,query_start=start,
+                                     backend=backend,key_tile=cfg.acer_key_tile)
+            context = context.permute(0,2,3,1,4).reshape_as(strip)
+            # Only the receiver-local nonlinear readout can be split into independent channels.
+            parts = []
+            for channel in range(0,H.shape[1],cfg.acer_channel_tile):
+                sl = slice(channel,channel+cfg.acer_channel_tile)
+                parts.append(self._run(self._conditioned_score,strip[:,sl],q0[:,sl],context[:,sl],
+                                       valid[:,sl],rematerialize=remat))
+            scores.append(torch.cat(parts,dim=1))
+        return torch.cat(scores,dim=2)
 
     def root_from_evidence(self,H,E,m,remat=False,*,return_blocks=False):
         cfg = self.config
@@ -386,7 +417,15 @@ class SRSAACER(SRSA):
         # Shared once per sample, across all receiver channels and query tiles.
         k,v = (f(e0).unflatten(-1,(cfg.readout_heads,-1)).transpose(1,2).contiguous()
                for f in (self.acer_k,self.acer_v))
-        nc,nt = cfg.acer_channel_tile,cfg.acer_query_tile
+        if isinstance(cfg, SlotACERConfig):
+            block = self._slot_root_scores(H,k,v,m,e_ok,remat)
+        else:
+            block = self._temporal_root_scores(H,k,v,m,e_ok,remat)
+        z,ok = masked_logmeanexp(block,m,cfg.pool_inverse_temperature)
+        return (z,ok,block) if return_blocks else (z,ok)
+
+    def _temporal_root_scores(self,H,k,v,m,e_ok,remat):
+        nc,nt = self.config.acer_channel_tile,self.config.acer_query_tile
         per_channel = []
         for i in range(0,H.shape[1],nc):
             per_time = []
@@ -394,9 +433,7 @@ class SRSAACER(SRSA):
                 sl = (slice(None),slice(i,i+nc),slice(p,p+nt))
                 per_time.append(self._run(self._root_tile,H[sl],k,v,m[sl],e_ok,p,rematerialize=remat))
             per_channel.append(torch.cat(per_time,-1))
-        block = torch.cat(per_channel,1)
-        z,ok = masked_logmeanexp(block,m,cfg.pool_inverse_temperature)
-        return (z,ok,block) if return_blocks else (z,ok)
+        return torch.cat(per_channel,1)
 
     def root_head(self, encoded, valid):
         # Standalone use; the joint path below computes E only once for both tasks.

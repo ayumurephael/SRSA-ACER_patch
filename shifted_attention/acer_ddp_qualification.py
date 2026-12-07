@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from .config import ACERConfig
+from .config import SlotACERConfig
 from .model import SRSAACER
 from .train import diagnostic_counts, masks, reconstruction_coordinates, scaled_loss, task_weights
 from .data import atomic_json
@@ -92,12 +92,12 @@ def main():
     torch.cuda.set_device(device);dist.init_process_group("nccl")
     rank=dist.get_rank(); world=dist.get_world_size()
     if world!=6:raise RuntimeError("six ranks required")
-    cfg=replace(ACERConfig.fixture(),stream_width=64,route_dim=32)
+    cfg=replace(SlotACERConfig.fixture(),stream_width=64,route_dim=32)
     torch.manual_seed(101);net=DDP(SRSAACER(cfg).to(device),device_ids=[local],broadcast_buffers=False)
     reference=deepcopy(net.module) if rank==0 else None
     ids=list(range(rank,24,6)); opt=torch.optim.AdamW(net.module.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95))
     counts=perform(net,ids,1,device,world,True,True)
-    report={"world":world,"global_batch":24,"width":64,"blocks":1,"backend":"nccl",
+    report={"architecture_id":cfg.architecture_id,"normalization_mode":cfg.normalization_mode,"world":world,"global_batch":24,"width":64,"blocks":1,"backend":"nccl",
             "precision":"bf16-matmul-fp32-state","task_counts":counts}
     if rank==0:
         reference_counts=perform(reference,range(24),1,device,world,False,False)

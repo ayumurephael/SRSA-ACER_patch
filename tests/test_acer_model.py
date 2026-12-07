@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 from shifted_attention import ACERConfig, SRSAACER
+from shifted_attention.config import SlotACERConfig, config_from_checkpoint
 from shifted_attention.evaluation.inference import Predictor
 from shifted_attention.model import SeedPool
 from shifted_attention.attention import GaugeFixedKeyProjection, MultiHeadAttention
@@ -93,10 +94,21 @@ def dense(mod,args):
     pos=torch.arange(p,device=x.device)
     radius=mod.config.acer_radius
     lag=(pos[:,None]-pos[None]).clamp(-radius,radius)+radius
-    logits=torch.einsum("bnuhd,bvhd->bnhuv",q,k)/math.sqrt(d//h)+mod.acer_lag[:,lag]
     e_ok=m.any(1)
-    safe=e_ok|((~e_ok.any(-1))[:,None] & (pos==0))
-    aij=logits.masked_fill(~safe[:,None,None,None,:],-torch.inf).softmax(-1)
+    score=torch.einsum("bnuhd,bvhd->bnhuv",q,k)/math.sqrt(d//h)
+    if isinstance(mod.config,SlotACERConfig):
+        # Positive masses for modest FP64 fixture logits. Including every channel
+        # here catches callers that discard rivals outside the model's channel tile.
+        support=m[:,:,None,:,None] & e_ok[:,None,None,None,:]
+        affinities=score.masked_fill(~support,-torch.inf).exp()
+        mass=affinities.sum(1,keepdim=True)
+        assigned=affinities / torch.where(mass>0,mass,1.0)
+        weighted=assigned * mod.acer_lag[:,lag].exp()
+        total=weighted.sum(-1,keepdim=True)
+        aij=weighted / torch.where(total>0,total,1.0)
+    else:
+        safe=e_ok|((~e_ok.any(-1))[:,None] & (pos==0))
+        aij=(score+mod.acer_lag[:,lag]).masked_fill(~safe[:,None,None,None,:],-torch.inf).softmax(-1)
     ctx=torch.einsum("bnhuv,bvhd->bnuhd",aij,v).reshape_as(H)
     H1=torch.where(m[...,None],H+mod.acer_out(mod.acer_gate(H0).sigmoid()*ctx),0.)
     H2=torch.where(m[...,None],H1+mod.acer_ff(mod.acer_ffnorm(H1)),0.)
@@ -109,9 +121,10 @@ def dense(mod,args):
     return a,z
 
 
-def test_whole_diagnostic_heads_equal_dense_oracle_and_backward():
+@pytest.mark.parametrize("config_class",[ACERConfig,SlotACERConfig])
+def test_whole_diagnostic_heads_equal_dense_oracle_and_backward(config_class):
     torch.manual_seed(3)
-    cfg=replace(ACERConfig.fixture(),acer_channel_tile=2,acer_query_tile=3)
+    cfg=replace(config_class.fixture(),acer_channel_tile=2,acer_query_tile=3)
     mod=SRSAACER(cfg).double()
     with torch.no_grad(): mod.acer_lag.normal_(std=.2)
     ref=copy.deepcopy(mod)
@@ -166,9 +179,10 @@ def test_direct_masked_reconstruction_and_removal():
     assert sum(p.numel() for p in large.remove_reconstruction_head().parameters())==23731025
 
 
-def test_channel_equivariance_right_padding_and_root_gradient_paths():
+@pytest.mark.parametrize("config_class",[ACERConfig,SlotACERConfig])
+def test_channel_equivariance_right_padding_and_root_gradient_paths(config_class):
     torch.manual_seed(4)
-    mod=SRSAACER(ACERConfig.fixture()).double().eval()
+    mod=SRSAACER(config_class.fixture()).double().eval()
     x,obs,t,c,r=example()
     initial=mod(x,obs,t,c,r)
     order=[3,1,0,2]
@@ -185,9 +199,10 @@ def test_channel_equivariance_right_padding_and_root_gradient_paths():
 
 
 @pytest.mark.parametrize("exported",[False,True])
-def test_load_checkpoint_strict_clean(tmp_path,exported):
+@pytest.mark.parametrize("config_class",[ACERConfig,SlotACERConfig])
+def test_load_checkpoint_strict_clean(tmp_path,exported,config_class):
     torch.manual_seed(9)
-    m=SRSAACER(ACERConfig.fixture()).eval()
+    m=SRSAACER(config_class.fixture()).eval()
     if exported:m.remove_reconstruction_head()
     x,obs,t,c,r=example();x=x.float()
     out=m(x,obs,t,c,r)
@@ -197,3 +212,17 @@ def test_load_checkpoint_strict_clean(tmp_path,exported):
     assert isinstance(pred.model,SRSAACER) and not pred.model.config.aux_reconstruction
     y=pred.model(x,obs,t,c,r)
     for key in out:torch.testing.assert_close(y[key],out[key])
+
+
+def test_versioned_normalization_mode_is_checked_before_loading_weights():
+    legacy=asdict(ACERConfig.fixture())
+    slot=asdict(SlotACERConfig.fixture())
+    assert slot["architecture_id"] != legacy["architecture_id"]
+    assert isinstance(config_from_checkpoint(slot),SlotACERConfig)
+    historical={k:v for k,v in legacy.items() if k!="normalization_mode"}
+    assert type(config_from_checkpoint(historical)) is ACERConfig
+    for malformed in (dict(legacy,normalization_mode="slot_channel_time"),
+                      dict(slot,normalization_mode="temporal_softmax"),
+                      {k:v for k,v in slot.items() if k!="normalization_mode"}):
+        with pytest.raises(ValueError):
+            config_from_checkpoint(malformed)

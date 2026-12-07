@@ -101,6 +101,8 @@ class ACERConfig(ModelConfig):
     """Strictly versioned config for the patch evidence + conditional RCA head."""
     expected_architecture: ClassVar[str] = "srsa-acer-patch-w256-v1"
     architecture_id: str = expected_architecture
+    expected_mode: ClassVar[str] = "temporal_softmax"
+    normalization_mode: str = expected_mode
     stream_width: int = 256
     route_dim: int = 32
     acer_radius: int = 8
@@ -111,6 +113,8 @@ class ACERConfig(ModelConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.normalization_mode != self.expected_mode:
+            raise ValueError(f"{self.architecture_id} requires normalization_mode={self.expected_mode}")
         if self.system != "F" or self.point_seeds != 2:
             raise ValueError("SRSA-ACER requires backbone F and two evidence seeds")
         if type(self.acer_radius) != int or self.acer_radius < 0:
@@ -127,7 +131,36 @@ class ACERConfig(ModelConfig):
         return cls()
 
 
+    @classmethod
+    def from_checkpoint(cls, config):
+        # Early v1 checkpoints predate the explicit operator tag.
+        if cls is ACERConfig and isinstance(config, dict) and "normalization_mode" not in config:
+            config = {**config, "normalization_mode": cls.expected_mode}
+        return super().from_checkpoint(config)
+
+
+@dataclass(frozen=True)
+class SlotACERConfig(ACERConfig):
+    """All receivers compete for each evidence patch before time normalization."""
+    expected_architecture: ClassVar[str] = "srsa-acer-patch-w256-v2"
+    architecture_id: str = expected_architecture
+    expected_mode: ClassVar[str] = "slot_channel_time"
+    normalization_mode: str = expected_mode
+    acer_query_tile: int = 64
+    acer_key_tile: int = 32
+    acer_backend: str = "auto"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if type(self.acer_key_tile) is not int or self.acer_key_tile < 1:
+            raise ValueError("ACER evidence tile must be a positive integer")
+        if self.acer_backend not in ("auto", "triton", "dense", "tiled"):
+            raise ValueError("Unknown slot attention backend")
+
+
 def config_from_checkpoint(data):
+    if isinstance(data, dict) and data.get("architecture_id") == SlotACERConfig.expected_architecture:
+        return SlotACERConfig.from_checkpoint(data)
     if isinstance(data, dict) and data.get("architecture_id") == ACERConfig.expected_architecture:
         return ACERConfig.from_checkpoint(data)
     return ModelConfig.from_checkpoint(data)

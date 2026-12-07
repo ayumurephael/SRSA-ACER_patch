@@ -1,10 +1,10 @@
 """Six-rank shape admission using a real optimizer step; output envelopes are tied to SHA/UUID."""
-import argparse, json, os, subprocess, time
+import argparse, json, math, os, subprocess, time
 from pathlib import Path
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from shifted_attention.config import ACERConfig
+from shifted_attention.config import SlotACERConfig
 from shifted_attention.model import SRSAACER
 from shifted_attention.train import execution_config, scaled_loss
 from shifted_attention.data import atomic_json
@@ -31,14 +31,15 @@ def main():
     cap=int(free//2**30)-2
     if cap<5: raise RuntimeError(f"rank {rank}: insufficient free capacity {free}")
     torch.cuda.set_per_process_memory_fraction(cap*2**30/total,dev)
-    cfg=execution_config(ACERConfig.for_system("F",stream_width=256),"adaptive-lag-v1")
+    cfg=execution_config(SlotACERConfig.for_system("F",stream_width=256),"adaptive-lag-v1")
     torch.manual_seed(17)
-    model=SRSAACER(cfg,execution_profile="adaptive-lag-v1",activation_extra_gib=6).to(dev)
+    extra = 20 if cap >= 36 else 12 if cap >= 24 else 6 if cap >= 12 else 2
+    model=SRSAACER(cfg,execution_profile="adaptive-lag-v1",activation_extra_gib=extra).to(dev)
     net=DDP(model,device_ids=[rank],broadcast_buffers=False)
     opt=torch.optim.AdamW(model.decay_parameter_groups(.05),lr=1e-5,betas=(.9,.95))
     rows=[]
     # Include boundaries of adaptive activation bins; largest case includes all long-distance bins.
-    for t,n in [(512,16),(1024,32),(2048,16),(2048,1),(2048,32),(2048,128),(4096,1),(4096,32),(4096,128),(8192,1),(8192,32),(8192,128)]:
+    for t,n in [(512,16),(1024,32),(1024,128),(2048,64),(2048,16),(2048,1),(2048,32),(2048,128),(4096,1),(4096,32),(4096,128),(8192,1),(8192,32),(8192,128)]:
         x=torch.randn(1,t,n,device=dev)
         seen=torch.ones_like(x,dtype=torch.bool)
         tm=torch.arange(t,device=dev,dtype=torch.float64)[None,:]
@@ -76,19 +77,19 @@ def main():
     eval_peak=dict(batch=2,t=t,n=n,allocated_mib=torch.cuda.max_memory_allocated(dev)/2**20,
                    reserved_mib=torch.cuda.max_memory_reserved(dev)/2**20)
     allrows=[None]*6
-    dist.all_gather_object(allrows,dict(rank=rank,uuid=uuid,free_mib=free/2**20,cap=cap,rows=rows,eval_peak=eval_peak))
+    dist.all_gather_object(allrows,dict(rank=rank,uuid=uuid,free_mib=free/2**20,cap=cap,extra=extra,rows=rows,eval_peak=eval_peak))
     if rank==0:
         caps=[r["cap"] for r in allrows]
         cards=[]
         for r in allrows:
             peak=max(z["reserved_mib"] for z in r["rows"])
             if peak>r["cap"]*1024:raise RuntimeError("allocator cap exceeded")
-            cards.append(dict(device_uuid=r["uuid"],minimum_free_mib=(r["cap"]+1)*1024,
+            cards.append(dict(device_uuid=r["uuid"],minimum_free_mib=math.ceil(max(peak, r["eval_peak"]["reserved_mib"]))+1024,
                               evidence="ACER joint FP32-state/BF16 complete step on this UUID at "+sha,
                               limits={k:[[8192,128]] for k in ("joint","clean","masked")},
                               fallback_joint_limits=[[8192,128]]))
-        atomic_json(a.policy,dict(architecture_id=cfg.architecture_id,sha=sha,cards=cards,
-                    allocator_caps_gib=caps,activation_extra_gib=[6]*6,stress=allrows))
+        atomic_json(a.policy,dict(architecture_id=cfg.architecture_id,normalization_mode=cfg.normalization_mode,sha=sha,cards=cards,
+                    allocator_caps_gib=caps,activation_extra_gib=[r["extra"] for r in allrows],stress=allrows))
     dist.barrier()
     dist.destroy_process_group()
 

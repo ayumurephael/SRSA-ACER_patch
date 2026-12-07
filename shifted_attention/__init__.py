@@ -1,5 +1,5 @@
 """Dual-stream Soft-Routed Spatiotemporal Attention."""
-from .config import ACERConfig, ModelConfig
+from .config import ACERConfig, ModelConfig, SlotACERConfig
 from .model import SRSA, SRSAACER
 
-__all__ = ["ACERConfig", "SRSAACER", "ModelConfig", "SRSA"]
+__all__ = ["SlotACERConfig", "ACERConfig", "SRSAACER", "ModelConfig", "SRSA"]

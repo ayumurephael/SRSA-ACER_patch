@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from .config import ACERConfig
+from .config import ACERConfig, SlotACERConfig, config_from_checkpoint
 from .data import Corpus, atomic_json, build_index, collate
 from .model import SRSAACER
 
@@ -54,9 +54,21 @@ def forward_flops(cfg, batch, rows, channels, selected_patches=0):
         decoder = selected_patches*w*(6*d*d+2*d) if cfg.aux_reconstruction else 0
     aux_encoder = stack if cfg.aux_reconstruction else 0
     supervised = tokenizer + stack + root + point
-    return dict(tokenizer=tokenizer, encoder=stack, root_readout=root, point_readout=point,
+    result = dict(tokenizer=tokenizer, encoder=stack, root_readout=root, point_readout=point,
                 total=supervised, auxiliary_encoder=aux_encoder, auxiliary_decoder=decoder,
                 auxiliary=aux_encoder+decoder, joint=supervised+aux_encoder+decoder)
+    if isinstance(cfg,SlotACERConfig):
+        # Fused production backend keeps all receiver channels in each local tile.
+        # Report its two backward sweeps separately from forward FLOPs. Padding to
+        # MMA hardware tile multiples, scalar reductions and memory traffic are excluded.
+        contraction = 2*tokens*p*d
+        result.update(slot_attention_forward=2*contraction,
+                      slot_attention_production_backward=7*contraction,
+                      slot_affinity_elements=b*cfg.readout_heads*n*p*p)
+        # Forward-equivalent work beyond the usual two backward GEMMs per forward
+        # GEMM: (7F - 2*2F)/3 = F. Used for placement, never charged to forward FLOPs.
+        result["slot_replay_work"] = contraction
+    return result
 
 
 def profile(dataset,model,widths,repeats,warmup,device):
@@ -138,11 +150,13 @@ def main():
     device=torch.device(args.device)
     if args.checkpoint is not None and args.stream_width is not None:
         p.error("--checkpoint sets the architecture; omit --stream-width")
-    cfg=ACERConfig.for_system(args.system, stream_width=args.stream_width)
+    cfg=SlotACERConfig.for_system(args.system, stream_width=args.stream_width)
     saved=None
     if args.checkpoint is not None:
         saved=torch.load(args.checkpoint,map_location="cpu",weights_only=False)
-        cfg=ACERConfig.from_checkpoint(saved["model_config"])
+        cfg=config_from_checkpoint(saved["model_config"])
+        if not isinstance(cfg,ACERConfig):
+            raise ValueError("ACER profiling requires an ACER checkpoint")
     torch.manual_seed(17)
     model=SRSAACER(cfg).to(device)
     if saved is not None:

@@ -21,7 +21,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from .config import ACERConfig as ModelConfig
+from .config import ACERConfig, SlotACERConfig, config_from_checkpoint
 from .data import REPLACEMENT_EDITION
 from .rank_balance import RANK_BALANCE_VERSION, SHAPE_BALANCE_VERSION, rank_offsets
 from .data import Corpus, atomic_json, build_index, collate, consumption_order, production_edition, selection_subset, validation_halves, MODES
@@ -288,7 +288,11 @@ def prior_indices(table, seed, budget, cursor):
 
 
 def check_checkpoint_contract(saved, contract):
-    if saved["contract"]!=contract:
+    old = saved["contract"]
+    model = old.get("model_config", {})
+    if model.get("architecture_id") == ACERConfig.expected_architecture and "normalization_mode" not in model:
+        old = {**old, "model_config": {**model, "normalization_mode": ACERConfig.expected_mode}}
+    if old!=contract:
         raise ValueError("checkpoint resume contract differs from saved data, schedule, world or architecture")
 
 
@@ -331,6 +335,8 @@ def run(args):
     if policy:
         if not args.fixture and policy.get("architecture_id") != config.architecture_id:
             raise ValueError("Require an SRSA-ACER-specific GPU qualification; old SRSA view-policy limits are invalid")
+        if not args.fixture and isinstance(config, SlotACERConfig) and policy.get("normalization_mode") != config.normalization_mode:
+            raise ValueError("View policy must qualify this ACER normalization mode")
         plan["view_policy"] = policy
         plan["microtasks_per_rank"] = {"joint":4, "mixed":5}
         if edition != REPLACEMENT_EDITION and not args.fixture:
@@ -400,7 +406,7 @@ def run(args):
         saved=torch.load(latest,map_location="cpu",weights_only=False)
         expected_contract = native_contract if policy and "view_receipt" not in saved else contract
         check_checkpoint_contract(saved,expected_contract)
-        if ModelConfig.from_checkpoint(saved["model_config"]) != config:
+        if config_from_checkpoint(saved["model_config"]) != config:
             raise ValueError("checkpoint model metadata differs from training configuration")
         model.load_state_dict(saved["model"], strict=True)
         opt.load_state_dict(saved["optimizer"])
@@ -629,6 +635,8 @@ def run(args):
     selected=torch.load(best,map_location="cpu",weights_only=False)
     expected_best_contract = native_contract if policy and "view_receipt" not in selected else contract
     check_checkpoint_contract(selected,expected_best_contract)
+    if config_from_checkpoint(selected["model_config"]) != config:
+        raise ValueError("selected checkpoint model differs from training configuration")
     model.load_state_dict(selected["model"])
     best_step=selected["step"]
     del selected
@@ -661,8 +669,10 @@ def training_config(args):
     stream_width = getattr(args, "stream_width", None)
     if args.fixture and stream_width is not None:
         raise ValueError("--stream-width is for production models; --fixture uses a fixed test model")
-    config = (ModelConfig.fixture() if args.fixture
-              else ModelConfig.for_system(args.system, stream_width=stream_width))
+    modes = {SlotACERConfig.expected_mode: SlotACERConfig, ACERConfig.expected_mode: ACERConfig}
+    config_class = modes[getattr(args, "normalization_mode", SlotACERConfig.expected_mode)]
+    config = (config_class.fixture() if args.fixture
+              else config_class.for_system(args.system, stream_width=stream_width))
     overrides = {name: getattr(args,name) for name in ("aux_reconstruction", "checkpoint_blocks", "checkpoint_decoder")
                  if getattr(args,name,None) is not None}
     for arg, field in (("patch_chunk","patch_chunk_size"),("source_chunk","source_chunk_size"),
@@ -747,6 +757,8 @@ def main():
     p.add_argument("--activation-extra-gib",nargs="+",type=int,
                    help="Spare-memory tier beyond full rematerialization, one shared value or one per global rank.")
     p.add_argument("--system",choices=["F"],default="F")
+    p.add_argument("--normalization-mode",choices=(SlotACERConfig.expected_mode, ACERConfig.expected_mode),
+                   default=SlotACERConfig.expected_mode,help="Select the versioned ACER architecture.")
     p.add_argument("--stream-width", type=int,
                    help="Width of each stream; SRSA-ACER uses 256. The route dimension is width per head.")
     p.add_argument("--resume",action="store_true")

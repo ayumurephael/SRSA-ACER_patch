@@ -17,8 +17,8 @@ def estimated_batch_work(config, batch, rows, channels):
     # The mask is sampled after rank placement. Estimate its decoder component
     # using the training probability and the all-masked restoration rule.
     masked = round(batch * channels * (0.15 * patches - 0.15 ** patches))
-    gemms = forward_flops(config, batch, rows, channels, selected_patches=masked)["joint"]
-    return gemms
+    cost = forward_flops(config, batch, rows, channels, selected_patches=masked)
+    return cost["joint"] + cost.get("slot_replay_work",0)
 
 
 def _place(groups, world, effective):

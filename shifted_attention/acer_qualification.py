@@ -7,7 +7,7 @@ import torch
 from .acer_kernel import acer_attention
 
 
-def case(device,dtype,backend,c,u,p,d,r,start,all_empty=False,projection_bf16=False,singleton=False):
+def case(device,dtype,backend,c,u,p,d,r,start,all_empty=False,projection_bf16=False,singleton=False,normalization_mode='temporal_softmax'):
     b,h=2,8
     common=dict(device=device,dtype=dtype,requires_grad=True)
     q=torch.randn(b,h,c,u,d,**common)
@@ -24,9 +24,16 @@ def case(device,dtype,backend,c,u,p,d,r,start,all_empty=False,projection_bf16=Fa
     if singleton: ev[:]=False; ev[0,p//2]=True
     args=(q,k,v,lag)
     g=torch.randn_like(q)
-    ref=acer_attention(*args,rx,ev,start,backend="dense")
+    if normalization_mode == "slot_channel_time":
+        from .acer_slot import slot_attention
+
+        def attention(q, k, v, lag, recv, evidence, first, *, backend):
+            return slot_attention(q, k, v, recv, evidence, lag, first, backend=backend)
+    else:
+        attention = acer_attention
+    ref=attention(*args,rx,ev,start,backend="dense")
     gr=torch.autograd.grad(ref,args,g)
-    tst=acer_attention(*args,rx,ev,start,backend=backend)
+    tst=attention(*args,rx,ev,start,backend=backend)
     gt=torch.autograd.grad(tst,args,g)
     errors={}
     for name,left,right in zip(("O","Q","K","V","lag"),(tst,*gt),(ref,*gr)):
@@ -50,7 +57,7 @@ def case(device,dtype,backend,c,u,p,d,r,start,all_empty=False,projection_bf16=Fa
                 projection_bf16=projection_bf16,singleton=singleton,errors=errors)
 
 
-def audit(device):
+def audit(device, normalization_mode='temporal_softmax'):
     device=torch.device(device)
     torch.manual_seed(8361)
     torch.set_num_threads(1)
@@ -62,20 +69,21 @@ def audit(device):
     for c,u,p,d,r,start,empty in ((3,91,113,64,8,5,False),(2,33,69,64,8,34,True),
             (2,21,83,64,8,43,False),(2,66,193,64,8,106,False),
             (1,1,1,64,0,0,True)):
-        results.append(case(device,dtype,backend,c,u,p,d,r,start,empty))
+        results.append(case(device,dtype,backend,c,u,p,d,r,start,empty,normalization_mode=normalization_mode))
     if device.type=="cuda":
         for single in (False,True):
-            results.append(case(device,dtype,backend,4,35,87,64,8,12,projection_bf16=True,singleton=single))
-    return dict(device=str(device),gpu=torch.cuda.get_device_name(device) if device.type=="cuda" else None,
+            results.append(case(device,dtype,backend,4,35,87,64,8,12,projection_bf16=True,singleton=single,normalization_mode=normalization_mode))
+    return dict(device=str(device),normalization_mode=normalization_mode,gpu=torch.cuda.get_device_name(device) if device.type=="cuda" else None,
                 pytorch=torch.__version__,backend=backend,dtype=str(dtype),passed=True,cases=results)
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--device",default="cpu")
+    p.add_argument("--normalization-mode",choices=("temporal_softmax","slot_channel_time"),default="temporal_softmax")
     p.add_argument("--output",type=Path)
     args=p.parse_args()
-    stats=audit(args.device)
+    stats=audit(args.device,args.normalization_mode)
     val=json.dumps(stats,indent=2)
     if args.output: args.output.write_text(val+"\n",encoding="utf8")
     print(val)

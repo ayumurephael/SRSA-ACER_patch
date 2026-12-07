@@ -38,6 +38,12 @@ class Predictor:
         config = dict(ckpt["model_config"])
         weights = ckpt["model"]
         cfg = config_from_checkpoint(config)
+        contract = ckpt.get("contract", {}).get("model_config")
+        if contract is not None:
+            contract_cfg = config_from_checkpoint(contract)
+            if (cfg.architecture_id != contract_cfg.architecture_id
+                    or getattr(cfg,"normalization_mode",None) != getattr(contract_cfg,"normalization_mode",None)):
+                raise ValueError("checkpoint operator differs from its training contract")
         self.is_acer = isinstance(cfg, ACERConfig)
         self.model = (SRSAACER if self.is_acer else SRSA)(cfg)
         self.model.load_state_dict(weights, strict=True)

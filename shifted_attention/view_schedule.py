@@ -36,7 +36,8 @@ def admit_devices(cards,current):
 def view_work(cfg,t,n):
     p=(t+cfg.patch_width-1)//cfg.patch_width
     f=forward_flops(cfg,1,t,n,round(n*(.15*p-.15**p)))
-    return dict(joint=f["joint"],clean=f["total"],masked=f["auxiliary"]+f["tokenizer"])
+    extra=f.get("slot_replay_work",0)
+    return dict(joint=f["joint"]+extra,clean=f["total"]+extra,masked=f["auxiliary"]+f["tokenizer"])
 
 
 def _permutation(compatible):
