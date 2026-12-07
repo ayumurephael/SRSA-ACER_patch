@@ -8,6 +8,8 @@ import torch
 from torch.nn import functional as F
 from shifted_attention import ACERConfig, SRSAACER
 from shifted_attention.evaluation.inference import Predictor
+from shifted_attention.model import SeedPool
+from shifted_attention.attention import GaugeFixedKeyProjection, MultiHeadAttention
 
 
 def example():
@@ -22,6 +24,54 @@ def example():
     cn=torch.ones(3,4,dtype=torch.bool)
     rows=torch.ones(3,91,dtype=torch.bool);rows[1,87:]=False
     return x,obs,tm,cn,rows
+
+
+def test_evidence_key_bias_is_an_exact_softmax_gauge():
+    torch.manual_seed(212)
+    legacy=SeedPool(32,4,2).double()
+    canonical=SeedPool(32,4,2,gauge_fix_key_bias=True).double()
+    # Test a nonzero shared key bias, not just the zero-value initialization.
+    with torch.no_grad():legacy.attention.k_proj.bias.normal_(std=2)
+    canonical.load_state_dict(legacy.state_dict(),strict=True)
+    seen=torch.tensor([[True,True,False,True],[False]*4],dtype=torch.bool)
+    a=torch.randn(2,4,32,dtype=torch.double,requires_grad=True)
+    b=a.detach().clone().requires_grad_()
+    original, fixed=legacy(a,seen),canonical(b,seen)
+    torch.testing.assert_close(original,fixed,atol=4e-14,rtol=1e-13)
+    probe=torch.randn_like(original)
+    (original*probe).sum().backward(); (fixed*probe).sum().backward()
+    torch.testing.assert_close(a.grad,b.grad,atol=4e-14,rtol=1e-13)
+    assert canonical.attention.k_proj.bias.grad.count_nonzero().item()==0
+    assert legacy.attention.k_proj.bias.grad.abs().max()<1e-13
+    for name,p in legacy.named_parameters():
+        torch.testing.assert_close(p.grad,dict(canonical.named_parameters())[name].grad,
+                                   atol=1e-13,rtol=1e-12)
+
+
+def test_time_self_attention_public_key_bias_gauge_only_in_acer():
+    from shifted_attention import ModelConfig,SRSA
+    torch.manual_seed(214)
+    cfg=ACERConfig.fixture()
+    fixed=SRSAACER(cfg).double().blocks[0].time_attention
+    old=SRSA(ModelConfig.fixture()).blocks[0].time_attention
+    assert isinstance(fixed.k_proj,GaugeFixedKeyProjection)
+    assert not isinstance(old.k_proj,GaugeFixedKeyProjection)
+    ref=MultiHeadAttention(cfg.stream_width,cfg.temporal_heads).double()
+    with torch.no_grad():fixed.k_proj.bias.normal_(std=1.7)
+    ref.load_state_dict(fixed.state_dict())
+    x=torch.randn(2,7,cfg.stream_width,dtype=torch.float64,requires_grad=True)
+    y=x.detach().clone().requires_grad_()
+    rx=torch.tensor([[True,True,False,True,True,True,True],[True]*7])
+    kv=torch.tensor([[True,True,False,True,False,True,False],[False]*7])
+    af=fixed(x,x,kv,rx); ar=ref(y,y,kv,rx)
+    torch.testing.assert_close(af,ar,atol=4e-14,rtol=1e-13)
+    u=torch.randn_like(af)
+    (af*u).sum().backward();(ar*u).sum().backward()
+    assert fixed.k_proj.bias.grad.count_nonzero()==0
+    assert ref.k_proj.bias.grad.abs().max()<1e-13
+    torch.testing.assert_close(x.grad,y.grad,rtol=1e-12,atol=1e-13)
+    for key, par in fixed.named_parameters():
+        torch.testing.assert_close(par.grad,dict(ref.named_parameters())[key].grad,rtol=1e-12,atol=1e-13)
 
 
 def dense(mod,args):

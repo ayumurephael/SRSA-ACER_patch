@@ -50,6 +50,12 @@ def check(device, seed):
         rel=da.norm().item()/max(rn,1e-6)
         ok=(torch.isfinite(da).all().item() and ((absmax<=1e-5) if rn<1e-6 else (rel<=.02)))
         errors[n]=dict(relative_l2=rel,max_abs=absmax,reference_norm=rn,passed=ok)
+        if n=="evidence_pool.attention.k_proj.bias":
+            # This parameter is a softmax gauge, so BOTH gradients must be exactly
+            # zero, not just close to one another after quantized cancellation.
+            both_zero=(t.count_nonzero().item()==0 and cand[n].count_nonzero().item()==0)
+            ok=ok and both_zero
+            errors[n].update(passed=ok,analytically_zero_both=both_zero)
         if not ok:fail.append(n)
     return dict(device=str(device),gpu=torch.cuda.get_device_name(device),torch=str(torch.__version__),
                 seed=seed,shape=list(H.shape),autocast='bf16',cases='shared-KV, 17 bins, empty sample, partial source, absolute query offsets',

@@ -61,7 +61,8 @@ class DualStreamBlock(nn.Module):
         super().__init__()
         s = cfg.stream_width
         self.time_norm = nn.LayerNorm(s)
-        self.time_attention = MultiHeadAttention(s, cfg.temporal_heads)
+        self.time_attention = MultiHeadAttention(s, cfg.temporal_heads,
+                                                 gauge_fix_key_bias=isinstance(cfg, ACERConfig))
         self.channel_norm = nn.LayerNorm(s)
         self.channel_attention = (ShiftedChannelAttention(cfg) if cfg.shifted_control
                                   else SoftRoutedChannelAttention(cfg, use_lag_vjp=use_lag_vjp))
@@ -88,14 +89,14 @@ class DualStreamBlock(nn.Module):
 
 class SeedPool(nn.Module):
     """Shared learned seeds; the whole residual path vanishes on empty sets."""
-    def __init__(self, dim, heads, seeds, source_chunk=None):
+    def __init__(self, dim, heads, seeds, source_chunk=None, *, gauge_fix_key_bias=False):
         super().__init__()
         self.seeds = nn.Parameter(torch.empty(seeds, dim))
         nn.init.normal_(self.seeds, std=0.02)
         self.q_norm = nn.LayerNorm(dim)
         self.kv_norm = nn.LayerNorm(dim)
         self.ff_norm = nn.LayerNorm(dim)
-        self.attention = MultiHeadAttention(dim, heads)
+        self.attention = MultiHeadAttention(dim, heads, gauge_fix_key_bias=gauge_fix_key_bias)
         self.ff = feed_forward(dim)
         self.source_chunk = source_chunk
 
@@ -335,7 +336,7 @@ class SRSAACER(SRSA):
         super().__init__(cfg, **kwargs)
 
     def _build_heads(self,cfg,s,d,w):
-        self.evidence_pool = SeedPool(d,cfg.readout_heads,cfg.point_seeds)
+        self.evidence_pool = SeedPool(d,cfg.readout_heads,cfg.point_seeds,gauge_fix_key_bias=True)
         self.evidence_compress = CorrectedProjection(cfg.point_seeds*d,d)
         self.evidence_norm = nn.LayerNorm(d)
         self.point_affine = StateLinear(d,w)

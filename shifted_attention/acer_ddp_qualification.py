@@ -41,7 +41,14 @@ def perform(model,indices,step,device,world,dist_mode,split):
     nums=sum((torch.cat((diagnostic_counts(masks(b)),k.reshape(1))) for b,_,k in items),
              torch.zeros(3,dtype=torch.int64)).to(device)
     if dist_mode: dist.all_reduce(nums)
-    scale=task_weights(nums,world)
+    if dist_mode:
+        scale=task_weights(nums,world)
+    else:
+        # DDP multiplies each local loss by the world size *before* the
+        # BF16 VJP, then averages FP32 parameter grads. Match both rounding
+        # locations. Applying 1/world before the BF16 VJP is mathematically
+        # equivalent but would compare two different finite-precision programs.
+        scale=torch.tensor([world/n if n else 0. for n in nums.tolist()],device=device)
     # Mixed final task must reduce all previously unsynchronized branches.
     work=[(b,m,v) for ix,(b,m,_) in enumerate(items) for v in
           (("clean","masked") if split and ix==len(items)-1 else ("joint",))]
@@ -93,10 +100,13 @@ def main():
     report={"world":world,"global_batch":24,"width":64,"blocks":1,"backend":"nccl",
             "precision":"bf16-matmul-fp32-state","task_counts":counts}
     if rank==0:
-        reference_counts=perform(reference,range(24),1,device,1,False,False)
+        reference_counts=perform(reference,range(24),1,device,world,False,False)
+        for parameter in reference.parameters():
+            if parameter.grad is not None:parameter.grad.div_(world)
         assert counts==reference_counts
         grads=lambda mdl:{k:p.grad for k,p in mdl.named_parameters() if p.requires_grad}
         report["single_vs_ddp_grad"]=compare(grads(net.module),grads(reference),"whole gradient")
+        report["gradient_reference"]="serial 24 joint windows; independent scalar global counts weights, identical BF16 loss scaling, FP32 division by six"
         del reference
     dist.barrier();torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True);opt.step()
     snap=io.BytesIO()

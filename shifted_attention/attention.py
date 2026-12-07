@@ -29,6 +29,20 @@ class StateLinear(nn.Linear):
         return super().forward(x)
 
 
+class GaugeFixedKeyProjection(StateLinear):
+    """Shared key bias is a rowwise score shift; fix its unidentifiable value to zero.
+
+    The bias remains a registered, graph-connected parameter (checkpoint/DDP contract).
+    The analytic VJP is identically zero instead of a cancellation between BF16 terms.
+    Only valid for attention where the same key vector shift applies to every legal source.
+    """
+    def forward(self, x):
+        y = F.linear(x, self.weight, None)
+        if bf16_autocast(x):
+            y = y.float()
+        return y + self.bias * 0.
+
+
 def _attention(q, k, v, mask_slice: Callable, source_chunk: int, bias_slice=None):
     """Exact attention with a bounded key tile and an explicit empty-row convention.
 
@@ -78,11 +92,11 @@ def _attention(q, k, v, mask_slice: Callable, source_chunk: int, bias_slice=None
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, dim, heads):
+    def __init__(self, dim, heads, *, gauge_fix_key_bias=False):
         super().__init__()
         self.heads = heads
         self.q_proj = StateLinear(dim, dim)
-        self.k_proj = StateLinear(dim, dim)
+        self.k_proj = (GaugeFixedKeyProjection if gauge_fix_key_bias else StateLinear)(dim, dim)
         self.v_proj = StateLinear(dim, dim)
         self.out_proj = StateLinear(dim, dim)
 
